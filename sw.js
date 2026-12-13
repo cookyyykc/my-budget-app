@@ -12,6 +12,7 @@ const ASSETS = [
   './js/components.js',
   './js/store.js',
   './js/sync-queue.js',
+  './js/github-sync.js',
   './js/format.js',
   './js/charts.js',
   './js/hyalite.js',
@@ -34,6 +35,8 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
+  // 跨域请求（GitHub 同步 API）直通网络，绝不进缓存，避免拿到旧账本
+  if (new URL(e.request.url).origin !== self.location.origin) return;
   e.respondWith(networkFirst(e.request));
 });
 

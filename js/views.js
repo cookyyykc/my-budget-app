@@ -6,6 +6,9 @@ import {
 } from './store.js';
 import { icon, toast, openSheet, closeSheet, confirmSheet, budgetStrip, tray } from './components.js';
 import { getQueueCount } from './sync-queue.js';
+import {
+  getSyncToken, setSyncToken, clearSyncToken, syncNow, getSyncStatus, onSyncStatus,
+} from './github-sync.js';
 import { pieChart, lineChart } from './charts.js';
 
 // 应用版本号，唯一来源是根目录 version.js（index.html 里先于 app.js 加载）。
@@ -48,6 +51,27 @@ function applyTheme() {
   if (meta) meta.content = dark ? '#0E1113' : '#F4F5F1';
 }
 applyTheme();
+// 远程同步改了主题时立刻生效；同步状态行原地更新，不整页重渲染（免得清掉正在输入的 token）
+document.addEventListener('ubudget:sync-applied', applyTheme);
+onSyncStatus(() => {
+  const el = document.getElementById('sync-status');
+  if (el) el.textContent = syncStatusText();
+});
+
+function syncStatusText() {
+  const st = getSyncStatus();
+  if (!getSyncToken() || st.state === 'unconfigured') return '未配置：粘贴 token 后开始同步';
+  if (st.state === 'syncing') return '同步中…';
+  if (st.state === 'error') return `同步失败：${st.error}（本地账本不受影响，会自动重试）`;
+  if (st.state === 'synced' && st.lastSyncedAt) {
+    const t = new Date(st.lastSyncedAt);
+    const hh = String(t.getHours()).padStart(2, '0');
+    const mm = String(t.getMinutes()).padStart(2, '0');
+    const ss = String(t.getSeconds()).padStart(2, '0');
+    return `已同步 ${hh}:${mm}:${ss}`;
+  }
+  return '已配置，等待同步';
+}
 
 /** 从最近 45 天的非空备注推导常用备注，不新增数据结构。 */
 function commonNotes() {
@@ -1209,7 +1233,7 @@ export const meView = {
         </div>
 
         <div class="section">
-          <div class="section-head"><h2>数据</h2><span class="hint">只存在这台设备</span></div>
+          <div class="section-head"><h2>数据</h2><span class="hint">本地账本与备份</span></div>
           ${/iPhone|iPad|iPod/.test(navigator.userAgent) && /Safari/.test(navigator.userAgent) && !/CriOS|FxiOS|EdgiOS|OPiOS/.test(navigator.userAgent) ? `<div class="banner" role="alert" style="background:color-mix(in srgb, var(--over) 12%, var(--surface-sunk))">
             ${icon('shield', 16)}<span><b>iOS Safari 不支持持久化存储</b>，清理浏览器数据可能导致账本丢失，请定期导出备份。</span>
           </div>` : ''}
@@ -1264,6 +1288,29 @@ export const meView = {
         </div>
 
         <div class="section">
+          <div class="section-head"><h2>云同步</h2><span class="hint">与空间版自动一致</span></div>
+          <div class="card">
+            <p class="notes">
+              账本会同步到你的 GitHub 私有仓库 <b>cookyyykc/my-budget-sync</b>，
+              浏览器版和空间版记的账自动合并。token 只存在这台设备的浏览器里，
+              不会进账本和备份文件。
+            </p>
+            <label class="field" style="margin-top:12px">
+              <span class="field-lab">GitHub token（仅限 my-budget-sync 仓库）</span>
+              <input type="password" id="sync-token" autocomplete="off" autocapitalize="none"
+                     spellcheck="false"
+                     placeholder="${getSyncToken() ? '已保存，输入新 token 可更换' : '粘贴 token'}" />
+            </label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn btn--sm" type="button" data-sync-act="save">保存并同步</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-sync-act="now">立即同步</button>
+              ${getSyncToken() ? '<button class="btn btn--ghost btn--sm" type="button" data-sync-act="disconnect">断开</button>' : ''}
+            </div>
+            <p class="notes mt-8" id="sync-status">${syncStatusText()}</p>
+          </div>
+        </div>
+
+        <div class="section">
           <div class="section-head"><h2>口径说明</h2></div>
           <div class="card">
             <div class="notes">
@@ -1273,7 +1320,7 @@ export const meView = {
               <p><b>餐饮合计</b>：三餐 + 零食，等于「餐饮」分类支出，在统计页表格下方跟餐饮子预算对账。</p>
               <p><b>预算</b>：分类子预算之和可以小于总预算，差额算未分配额度。</p>
               <p><b>金额</b>：全程以「分」为单位整数计算，不会出现浮点误差。</p>
-              <p><b>数据存储</b>：只存在这台设备的浏览器里，不上传任何服务器。</p>
+              <p><b>数据存储</b>：账本存在这台设备的浏览器里；配置云同步后，还会同步到你自己的 GitHub 私有仓库。</p>
                     </div>
         ${APP_VERSION ? `<p class="version-foot">版本 ${APP_VERSION}</p>` : ''}
       </div>`;
@@ -1293,6 +1340,8 @@ export const meView = {
     window.addEventListener('online', refreshSyncCount);
     window.addEventListener('offline', refreshSyncCount);
     bind(root, (e) => {
+      const syncAct = e.target.closest('[data-sync-act]')?.dataset.syncAct;
+      if (syncAct) { void handleSyncAction(syncAct, root); return; }
       const set = e.target.closest('[data-set]')?.dataset.set;
       if (set) { openSetting(set, root); return; }
       const act = e.target.closest('[data-act]')?.dataset.act;
@@ -1314,6 +1363,32 @@ export const meView = {
     });
   },
 };
+
+async function handleSyncAction(act, root) {
+  if (act === 'disconnect') {
+    clearSyncToken();
+    toast('已断开云同步，本地账本保留');
+    rerender(root);
+    return;
+  }
+  if (act === 'save') {
+    const input = root.querySelector('#sync-token');
+    const value = input?.value.trim() || '';
+    if (value) {
+      try { setSyncToken(value); } catch (err) { toast(err.message); return; }
+      if (input) input.value = '';
+    } else if (!getSyncToken()) {
+      toast('先粘贴 token');
+      input?.focus();
+      return;
+    }
+  }
+  if (!getSyncToken()) { toast('先粘贴 token 并保存'); return; }
+  const st = await syncNow();
+  if (st.state === 'synced') toast('已同步');
+  else if (st.state === 'error') toast(`同步失败：${st.error}`);
+  if (act === 'save') rerender(root);
+}
 
 // ---------------------------------------------------------------- 数据保护
 function persistLabel() {

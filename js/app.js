@@ -1,6 +1,7 @@
 import { icon, toast } from './components.js';
 import { store } from './store.js';
 import { scheduleQueueSync, registerBackgroundSync } from './sync-queue.js';
+import { initGithubSync } from './github-sync.js';
 import { setActiveView, recordView, ledgerView, statsView, meView, gotoMonth, backupFile } from './views.js';
 
 const TABS = [
@@ -248,8 +249,18 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+// 远程同步合并了新账：原地刷新当前页（保留滚动位置，记账草稿在模块状态里不会丢）
+document.addEventListener('ubudget:sync-applied', () => {
+  const y = window.scrollY;
+  setActiveView(current.view);
+  main.innerHTML = current.view.html();
+  current.view.mount(main);
+  window.scrollTo(0, y);
+});
+
 mountTabs();
 render();
+initGithubSync(store);
 scheduleQueueSync();
 void registerBackgroundSync();
 window.addEventListener('resize', syncTabIndicator);

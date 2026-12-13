@@ -1223,7 +1223,7 @@ table.data tfoot tr + tr td { border-top: 1px solid var(--line); padding-top: va
 
 .field { display: block; margin-bottom: var(--sp-4); }
 .field-lab { display: block; font-size: 13px; color: var(--ink-2); margin-bottom: 6px; font-weight: 500; }
-.field input[type="text"], .field input[type="number"], .field input[type="date"], .field input[type="time"] {
+.field input[type="text"], .field input[type="password"], .field input[type="number"], .field input[type="date"], .field input[type="time"] {
   width: 100%;
   min-height: 44px;
   padding: 12px var(--sp-3);
@@ -1237,6 +1237,7 @@ table.data tfoot tr + tr td { border-top: 1px solid var(--line); padding-top: va
   transition: border-color var(--dur-fast) var(--ease-standard), background-color var(--dur-fast) var(--ease-standard), box-shadow var(--dur-fast) var(--ease-standard);
 }
 .field input[type="text"]:focus-visible,
+.field input[type="password"]:focus-visible,
 .field input[type="number"]:focus-visible,
 .field input[type="date"]:focus-visible,
 .field input[type="time"]:focus-visible {
@@ -1245,6 +1246,7 @@ table.data tfoot tr + tr td { border-top: 1px solid var(--line); padding-top: va
   outline: none;
 }
 .field input[type="text"]:invalid,
+.field input[type="password"]:invalid,
 .field input[type="number"]:invalid,
 .field input[type="date"]:invalid,
 .field input[type="time"]:invalid {
@@ -1252,6 +1254,7 @@ table.data tfoot tr + tr td { border-top: 1px solid var(--line); padding-top: va
   background-color: color-mix(in srgb, var(--alert) 5%, var(--surface));
 }
 .field input[type="text"]:disabled,
+.field input[type="password"]:disabled,
 .field input[type="number"]:disabled,
 .field input[type="date"]:disabled,
 .field input[type="time"]:disabled {

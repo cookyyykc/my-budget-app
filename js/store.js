@@ -73,6 +73,19 @@ function emptyState() {
     records: [],
     budget: structuredClone(DEFAULT_BUDGET),
     settings: { defaultAccountId: 'wechat', seeded: false, theme: 'system' },
+    // 云同步元数据：删除墓碑 + 预算/设置的整包更新时间（token 不在这里，单独存）
+    syncMeta: { tombstones: [], budgetUpdatedAt: '', settingsUpdatedAt: '' },
+  };
+}
+
+function normalizeSyncMeta(meta) {
+  const m = meta && typeof meta === 'object' ? meta : {};
+  return {
+    tombstones: (Array.isArray(m.tombstones) ? m.tombstones : [])
+      .filter((t) => t && t.id != null)
+      .map((t) => ({ id: t.id, deletedAt: String(t.deletedAt || '') })),
+    budgetUpdatedAt: String(m.budgetUpdatedAt || ''),
+    settingsUpdatedAt: String(m.settingsUpdatedAt || ''),
   };
 }
 
@@ -199,6 +212,7 @@ function parseState(raw) {
   parsed.records = parsed.records.map(normalizeRecord);
   parsed.budget = { ...structuredClone(DEFAULT_BUDGET), ...parsed.budget };
   parsed.settings = { defaultAccountId: 'wechat', seeded: false, theme: 'system', ...parsed.settings };
+  parsed.syncMeta = normalizeSyncMeta(parsed.syncMeta);
   return parsed;
 }
 
@@ -287,7 +301,78 @@ function emit() { listeners.forEach((fn) => fn()); }
 
 state = load();
 
+// 云同步挂钩：github-sync.js 注册回调，本地 mutation 后通知它防抖 push。
+// store 不 import 同步模块，避免循环依赖。
+let syncHook = null;
+function notifySync() { try { syncHook?.(); } catch { /* 同步失败不能影响记账 */ } }
+const nowISO = () => new Date().toISOString();
+
+function upsertTombstone(id, deletedAt) {
+  const list = state.syncMeta.tombstones;
+  const i = list.findIndex((t) => String(t.id) === String(id));
+  if (i >= 0) { if (deletedAt > list[i].deletedAt) list[i] = { id, deletedAt }; }
+  else list.push({ id, deletedAt });
+}
+
+/**
+ * 大改动（清空/载入历史/导入恢复/撤销导入）：现存记录全部刷新 updatedAt，
+ * 被清掉的旧记录补 tombstone，避免同步把旧账从另一边复活回来。
+ */
+function replaceRecordsBigChange(newRecords) {
+  const now = nowISO();
+  const newIds = new Set(newRecords.map((r) => String(r.id)));
+  for (const r of state.records) {
+    if (!newIds.has(String(r.id))) upsertTombstone(r.id, now);
+  }
+  state.syncMeta.tombstones = state.syncMeta.tombstones
+    .filter((t) => !newIds.has(String(t.id)));
+  state.records = newRecords.map((r) => normalizeRecord({ ...r, updatedAt: now }));
+}
+
 export const store = {
+  registerSyncHook(fn) { syncHook = fn; },
+
+  /** 组装同步 ledger（与空间版同一协议）；不含 token、不含设备本地设置 */
+  buildLedger() {
+    return {
+      app: 'university-budget-app',
+      syncFormat: 1,
+      updatedAt: nowISO(),
+      records: structuredClone(state.records),
+      tombstones: structuredClone(state.syncMeta.tombstones),
+      budget: structuredClone(state.budget),
+      budgetUpdatedAt: state.syncMeta.budgetUpdatedAt,
+      settings: {
+        defaultAccountId: state.settings.defaultAccountId,
+        theme: state.settings.theme,
+      },
+      settingsUpdatedAt: state.syncMeta.settingsUpdatedAt,
+    };
+  },
+
+  /** 应用远程合并结果：只覆盖同步字段，seeded/persistState 等本地设置保留；不触发 push */
+  applySyncLedger(ledger) {
+    state.records = (ledger.records || []).map(normalizeRecord);
+    if (ledger.budget && Object.keys(ledger.budget).length) {
+      state.budget = { ...structuredClone(DEFAULT_BUDGET), ...structuredClone(ledger.budget) };
+    }
+    if (ledger.settings?.defaultAccountId) state.settings.defaultAccountId = ledger.settings.defaultAccountId;
+    if (ledger.settings?.theme) state.settings.theme = ledger.settings.theme;
+    state.syncMeta = normalizeSyncMeta({
+      tombstones: ledger.tombstones,
+      budgetUpdatedAt: ledger.budgetUpdatedAt,
+      settingsUpdatedAt: ledger.settingsUpdatedAt,
+    });
+    persist(); emit();
+  },
+
+  /** 预算/设置时间戳为空时认领为当前时间（首次同步时用） */
+  claimSyncStamps({ budget = true, settings = true } = {}) {
+    const now = nowISO();
+    if (budget && !state.syncMeta.budgetUpdatedAt) state.syncMeta.budgetUpdatedAt = now;
+    if (settings && !state.syncMeta.settingsUpdatedAt) state.syncMeta.settingsUpdatedAt = now;
+    persist();
+  },
   get state() { return state; },
   get lastWriteError() { return lastWriteError; },
   get lastQueueError() { return lastQueueError; },
@@ -312,44 +397,54 @@ export const store = {
       tags: [],
       time: nowHHMM(),
       ...rec,
-      createdAt: new Date().toISOString(),
+      createdAt: nowISO(),
+      updatedAt: nowISO(),
     };
     record.tags = normalizeTags(record.tags);
     state.records.push(record);
-    persist(); emit();
+    persist(); emit(); notifySync();
     void queueRecord('upsert', record);
     return record;
   },
   updateRecord(id, patch) {
     const i = state.records.findIndex((r) => r.id === id);
     if (i < 0) return;
-    state.records[i] = normalizeRecord({ ...state.records[i], ...patch });
-    persist(); emit();
+    state.records[i] = normalizeRecord({ ...state.records[i], ...patch, updatedAt: nowISO() });
+    persist(); emit(); notifySync();
     void queueRecord('upsert', state.records[i]);
   },
   deleteRecord(id) {
     const removed = state.records.find((r) => r.id === id);
     state.records = state.records.filter((r) => r.id !== id);
-    persist(); emit();
+    if (removed) upsertTombstone(id, nowISO());
+    persist(); emit(); notifySync();
     if (removed) void queueRecord('delete', removed);
   },
   setBudget(patch) {
     state.budget = { ...state.budget, ...patch };
-    persist(); emit();
+    state.syncMeta.budgetUpdatedAt = nowISO();
+    persist(); emit(); notifySync();
   },
   setSetting(patch) {
     state.settings = { ...state.settings, ...patch };
-    persist(); emit();
+    // 只有同步字段（默认账户/主题）才打时间戳并触发同步；
+    // persistState、seeded 等设备本地设置不进 ledger。
+    if ('defaultAccountId' in patch || 'theme' in patch) {
+      state.syncMeta.settingsUpdatedAt = nowISO();
+      persist(); emit(); notifySync();
+    } else {
+      persist(); emit();
+    }
   },
   clearRecords() {
-    state.records = [];
+    replaceRecordsBigChange([]);
     state.settings.seeded = false;
-    persist(); emit();
+    persist(); emit(); notifySync();
   },
   loadHistory() {
-    state.records = buildHistory();
+    replaceRecordsBigChange(buildHistory());
     state.settings.seeded = true;
-    persist(); emit();
+    persist(); emit(); notifySync();
   },
   isSeeded() { return !!state.settings.seeded; },
   recoveredFrom() { return recoveredFrom; },
@@ -441,11 +536,17 @@ export const store = {
       return { ok: false, error: `存储空间不足，无法安全导入：${err?.message || String(err)}` };
     }
 
-    state.records = data.records;
-    if (data.budget) state.budget = { ...structuredClone(DEFAULT_BUDGET), ...data.budget };
-    if (data.settings?.defaultAccountId) state.settings.defaultAccountId = data.settings.defaultAccountId;
+    replaceRecordsBigChange(data.records);
+    if (data.budget) {
+      state.budget = { ...structuredClone(DEFAULT_BUDGET), ...data.budget };
+      state.syncMeta.budgetUpdatedAt = nowISO();
+    }
+    if (data.settings?.defaultAccountId) {
+      state.settings.defaultAccountId = data.settings.defaultAccountId;
+      state.syncMeta.settingsUpdatedAt = nowISO();
+    }
     state.settings.seeded = true;
-    persist(); emit();
+    persist(); emit(); notifySync();
     return { ok: true, count: data.records.length };
   },
 
@@ -454,8 +555,20 @@ export const store = {
     try {
       const raw = localStorage.getItem(`${KEY}.before-import`);
       if (!raw) return false;
+      const currentIds = state.records.map((r) => r.id);
       state = parseState(raw);
-      persist(); emit();
+      // 撤销也算大改动：现存记录刷新时间戳，撤销掉的记录补墓碑，防同步复活
+      const restoredIds = new Set(state.records.map((r) => String(r.id)));
+      const now = nowISO();
+      for (const id of currentIds) {
+        if (!restoredIds.has(String(id))) upsertTombstone(id, now);
+      }
+      state.syncMeta.tombstones = state.syncMeta.tombstones
+        .filter((t) => !restoredIds.has(String(t.id)));
+      state.records = state.records.map((r) => ({ ...r, updatedAt: now }));
+      state.syncMeta.budgetUpdatedAt = now;
+      state.syncMeta.settingsUpdatedAt = now;
+      persist(); emit(); notifySync();
       return true;
     } catch { return false; }
   },
