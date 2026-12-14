@@ -313,11 +313,19 @@ export function syncNow() {
   return inFlight;
 }
 
-/** 本地改动后防抖同步 */
-export function scheduleSync(delay = 1500) {
+/** 输入完（本地改动后）立即自动同步：只留 200ms 合并连点保存，避免重复请求 */
+export function scheduleSync(delay = 200) {
   if (!getSyncToken()) return;
   clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => { void syncNow(); }, delay);
+  debounceTimer = setTimeout(() => { debounceTimer = null; void syncNow(); }, delay);
+}
+
+/** 切后台/关页面前把待同步的改动立刻发出去，不等防抖 */
+function flushSync() {
+  if (!getSyncToken() || !debounceTimer) return;
+  clearTimeout(debounceTimer);
+  debounceTimer = null;
+  void syncNow();
 }
 
 export function initGithubSync(storeInstance) {
@@ -328,10 +336,12 @@ export function initGithubSync(storeInstance) {
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') void syncNow();
+      else flushSync();
     });
   }
   if (typeof window !== 'undefined') {
     window.addEventListener('online', () => { void syncNow(); });
+    window.addEventListener('pagehide', flushSync);
   }
   if (getSyncToken()) void syncNow();
   else setStatus({ state: 'unconfigured', error: '' });
